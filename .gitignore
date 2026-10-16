@@ -1,0 +1,11 @@
+/build/
+/dist/
+/.deps/
+*.user
+*.pdb
+*.ilk
+*.obj
+*.exe
+*.dll
+*.a
+*.lib
