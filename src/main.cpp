@@ -28,6 +28,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <iomanip>
 #include <memory>
@@ -107,6 +108,69 @@ static std::string Lower(std::string s) {
 
 static bool Contains(Rectangle r, Vector2 p) { return CheckCollisionPointRec(p, r); }
 
+// Drawing and hit testing share the same clip, including nested scroll panes.
+static bool gUiEnabled = true;
+static std::vector<Rectangle> gClips;
+static bool UiHit(Rectangle r) {
+    return gUiEnabled && Contains(r, GetMousePosition()) &&
+        (gClips.empty() || Contains(gClips.back(), GetMousePosition()));
+}
+static void BeginClip(Rectangle r) {
+    if (!gClips.empty()) r = GetCollisionRec(r, gClips.back());
+    gClips.push_back(r);
+    BeginScissorMode(static_cast<int>(r.x), static_cast<int>(r.y), static_cast<int>(r.width), static_cast<int>(r.height));
+}
+static void EndClip() {
+    gClips.pop_back();
+    EndScissorMode();
+    if (!gClips.empty()) {
+        auto r = gClips.back();
+        BeginScissorMode(static_cast<int>(r.x), static_cast<int>(r.y), static_cast<int>(r.width), static_cast<int>(r.height));
+    }
+}
+static bool ControlDown() { return IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL); }
+static bool ShiftDown() { return IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT); }
+
+struct ScrollState { float offset = 0, grab = 0; bool dragging = false; };
+static float MaxScroll(float content, float viewport) { return std::max(0.0f, content - viewport); }
+static void ScrollPane(Rectangle r, float contentHeight, ScrollState& state, float wheelStep = 42, bool horizontal = false) {
+    float extent = horizontal ? r.width : r.height;
+    float origin = horizontal ? r.x : r.y;
+    float mouse = horizontal ? static_cast<float>(GetMouseX()) : static_cast<float>(GetMouseY());
+    float maximum = MaxScroll(contentHeight, extent);
+    if (gUiEnabled && UiHit(r) && !horizontal && !ShiftDown()) state.offset -= GetMouseWheelMoveV().y * wheelStep;
+    state.offset = std::clamp(state.offset, 0.0f, maximum);
+    if (!IsMouseButtonDown(MOUSE_LEFT_BUTTON) || !gUiEnabled) state.dragging = false;
+    if (maximum == 0 || extent <= 0) { state.dragging = false; return; }
+    Rectangle track = horizontal ? Rectangle{r.x, r.y + r.height - 10, r.width, 8} : Rectangle{r.x + r.width - 10, r.y, 8, r.height};
+    float thumbHeight = std::min(extent, std::max(24.0f, extent * extent / contentHeight));
+    float travel = extent - thumbHeight;
+    float position = origin + travel * state.offset / maximum;
+    Rectangle thumb = horizontal ? Rectangle{position, track.y, thumbHeight, 8} : Rectangle{track.x, position, 8, thumbHeight};
+    if (UiHit(track) && IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) {
+        state.grab = Contains(thumb, GetMousePosition()) ? mouse - position : thumbHeight / 2;
+        state.dragging = true;
+    }
+    if (state.dragging && travel > 0) {
+        state.offset = std::clamp((mouse - origin - state.grab) / travel * maximum, 0.0f, maximum);
+        if (horizontal) thumb.x = origin + travel * state.offset / maximum;
+        else thumb.y = origin + travel * state.offset / maximum;
+    }
+    DrawRectangleRec(track, theme::edge);
+    DrawRectangleRec(thumb, state.dragging || UiHit(track) ? theme::cyan : theme::muted);
+}
+
+static size_t PreviousCharacter(const std::string& text, size_t at) {
+    if (at == 0) return 0;
+    do { --at; } while (at > 0 && (static_cast<unsigned char>(text[at]) & 0xc0) == 0x80);
+    return at;
+}
+static size_t NextCharacter(const std::string& text, size_t at) {
+    if (at >= text.size()) return text.size();
+    do { ++at; } while (at < text.size() && (static_cast<unsigned char>(text[at]) & 0xc0) == 0x80);
+    return at;
+}
+
 static void FillRound(Rectangle r, float roundness, Color c) {
     float cut = std::clamp(3.0f + roundness * 18.0f, 3.0f, 9.0f);
     Vector2 points[8] = {
@@ -139,9 +203,10 @@ static void MonoLabel(const std::string& value, float x, float y, float size, Co
 
 static std::string Elide(const std::string& s, float maxWidth, float size) {
     size = std::max(12.0f, size);
+    if (maxWidth <= 0) return {};
     if (MeasureTextEx(UiFont(), s.c_str(), size, UiSpacing(size)).x <= maxWidth) return s;
     std::string out = s;
-    while (out.size() > 3 && MeasureTextEx(UiFont(), (out + "...").c_str(), size, UiSpacing(size)).x > maxWidth) out.pop_back();
+    while (!out.empty() && MeasureTextEx(UiFont(), (out + "...").c_str(), size, UiSpacing(size)).x > maxWidth) out.resize(PreviousCharacter(out, out.size()));
     return out + "...";
 }
 
@@ -243,6 +308,7 @@ public:
                     if (progress_.cancel) break;
                     auto volume = ScanDirectory(root, 0);
                     if (!volume) continue;
+                    volume->parent = tree.get();
                     tree->size += volume->size; tree->fileCount += volume->fileCount;
                     tree->folderCount += volume->folderCount + 1;
                     tree->children.push_back(std::move(volume));
@@ -396,14 +462,16 @@ struct TextField {
     float caretBlink = 0;
 
     bool Draw(Rectangle r, const char* placeholder, bool submitOnEnter = false) {
-        Vector2 mouse = GetMousePosition();
-        if (IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) active = Contains(r, mouse);
+        if (gUiEnabled && IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) active = UiHit(r);
         bool submit = false;
-        if (active) {
+        if (active && gUiEnabled) {
             int c;
-            while ((c = GetCharPressed()) > 0) if (c >= 32 && c < 127 && value.size() < 2048) value.push_back(static_cast<char>(c));
-            if ((IsKeyPressed(KEY_BACKSPACE) || IsKeyPressedRepeat(KEY_BACKSPACE)) && !value.empty()) value.pop_back();
-            if (IsKeyDown(KEY_LEFT_CONTROL) && IsKeyPressed(KEY_V)) {
+            while ((c = GetCharPressed()) > 0) if (c >= 32 && value.size() < 2048 && !ControlDown()) {
+                int length = 0; const char* utf8 = CodepointToUTF8(c, &length); value.append(utf8, length);
+            }
+            if ((IsKeyPressed(KEY_BACKSPACE) || IsKeyPressedRepeat(KEY_BACKSPACE)) && !value.empty()) value.resize(PreviousCharacter(value, value.size()));
+            if (ControlDown() && IsKeyPressed(KEY_A)) value.clear();
+            if (ControlDown() && IsKeyPressed(KEY_V)) {
                 const char* clip = GetClipboardText(); if (clip) value += clip;
             }
             if (submitOnEnter && IsKeyPressed(KEY_ENTER)) submit = true;
@@ -421,17 +489,17 @@ struct TextField {
     }
 };
 
-static bool Button(Rectangle r, const std::string& text, Color accent = theme::cyan, bool filled = false) {
-    bool hover = Contains(r, GetMousePosition());
+static bool Button(Rectangle r, const std::string& text, Color accent = theme::cyan, bool filled = false, bool enabled = true) {
+    bool hover = enabled && UiHit(r);
     Color bg = filled ? WithAlpha(accent, hover ? 65 : 38) : (hover ? Color{19, 29, 48, 255} : theme::panel2);
     FillRound(r, .22f, bg);
     StrokeRound(r, .22f, hover ? accent : theme::edge, 1);
     auto sz = MeasureTextEx(UiFont(), text.c_str(), 15, UiSpacing(15));
-    Label(text, r.x + (r.width - sz.x) / 2, r.y + (r.height - 15) / 2, 15, hover ? accent : theme::text);
+    Label(text, r.x + (r.width - sz.x) / 2, r.y + (r.height - 15) / 2, 15, !enabled ? theme::muted : hover ? accent : theme::text);
     return hover && IsMouseButtonPressed(MOUSE_LEFT_BUTTON);
 }
 
-enum class ModalType { None, NewFile, NewFolder, Rename, DeleteConfirm };
+enum class ModalType { None, NewFile, NewFolder, Rename, DeleteConfirm, Unsaved };
 enum class ViewMode { Map, List };
 
 struct Toast { std::string text; Color color = theme::cyan; float life = 0; };
@@ -451,18 +519,83 @@ static DeleteResult DeletePath(const fs::path& path) {
     return {true, {}};
 }
 
+static std::string WindowsError() { return std::system_category().message(static_cast<int>(GetLastError())); }
+
+static bool ValidItemName(const std::string& name) {
+    if (name.empty() || name == "." || name == ".." || name.back() == '.' || name.back() == ' ') return false;
+    if (name.find_first_of("<>:\"/\\|?*") != std::string::npos) return false;
+    for (unsigned char c : name) if (c < 32) return false;
+    auto stem = Lower(name.substr(0, name.find('.')));
+    while (!stem.empty() && stem.back() == ' ') stem.pop_back();
+    if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" || stem == "conin$" || stem == "conout$") return false;
+    if (stem.size() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) && stem[3] >= '1' && stem[3] <= '9') return false;
+    return Widen(name).size() <= 255;
+}
+
+static bool CreateEmptyFile(const fs::path& path, std::string& error) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) { error = WindowsError(); return false; }
+    CloseHandle(file);
+    return true;
+}
+
+// Replace only after the entire new buffer reaches disk. Failed saves leave the original intact.
+static bool SaveFile(const fs::path& path, const std::string& text, std::string& error) {
+    static unsigned sequence = 0;
+    fs::path temporary;
+    HANDLE file = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        temporary = path.parent_path() / (L".win2stat-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(++sequence) + L".tmp");
+        file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file != INVALID_HANDLE_VALUE || GetLastError() != ERROR_FILE_EXISTS) break;
+    }
+    if (file == INVALID_HANDLE_VALUE) { error = WindowsError(); return false; }
+    DWORD written = 0;
+    bool ok = WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written, nullptr) && written == text.size() && FlushFileBuffers(file);
+    if (!ok) error = WindowsError();
+    CloseHandle(file);
+    if (ok && !ReplaceFileW(path.c_str(), temporary.c_str(), nullptr, 0, nullptr, nullptr)) { ok = false; error = WindowsError(); }
+    if (!ok) { std::error_code ignored; fs::remove(temporary, ignored); }
+    return ok;
+}
+
+struct WindowSize { int width, height; };
+static WindowSize StartupSize(int availableWidth, int availableHeight) {
+    return {std::max(1, std::min(1280, availableWidth * 9 / 10)), std::max(1, std::min(800, availableHeight * 9 / 10))};
+}
+
 class App {
+    friend struct AppTests;
 public:
     explicit App(fs::path initialPath = {}) {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_VSYNC_HINT | FLAG_MSAA_4X_HINT | FLAG_WINDOW_HIGHDPI);
-        InitWindow(1500, 920, "Win2Stat");
-        SetWindowMinSize(1120, 700);
+        // Windows already supplies physical client pixels for a DPI-aware process.
+        // GLFW's HIGHDPI flag scales the requested size again and can exceed the desktop.
+        SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_VSYNC_HINT | FLAG_MSAA_4X_HINT | FLAG_WINDOW_HIDDEN);
+        InitWindow(800, 480, "Win2Stat");
+        HWND window = static_cast<HWND>(GetWindowHandle());
+        POINT cursor{}; GetCursorPos(&cursor);
+        MONITORINFO monitor{sizeof(MONITORINFO)};
+        GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY), &monitor);
+        RECT outer{}, client{};
+        GetWindowRect(window, &outer); GetClientRect(window, &client);
+        int frameWidth = (outer.right - outer.left) - client.right;
+        int frameHeight = (outer.bottom - outer.top) - client.bottom;
+        int availableWidth = monitor.rcWork.right - monitor.rcWork.left - frameWidth;
+        int availableHeight = monitor.rcWork.bottom - monitor.rcWork.top - frameHeight;
+        auto size = StartupSize(availableWidth, availableHeight);
+        SetWindowMinSize(std::min(800, size.width), std::min(480, size.height));
+        SetWindowSize(size.width, size.height);
+        SetWindowPosition(monitor.rcWork.left + (availableWidth - size.width) / 2,
+                          monitor.rcWork.top + (availableHeight - size.height) / 2);
+#ifndef WIN2STAT_TEST
+        ClearWindowState(FLAG_WINDOW_HIDDEN);
+#endif
         SetExitKey(KEY_NULL);
         LoadFonts();
         std::error_code ec;
         rootPath_ = initialPath.empty() ? fs::current_path().root_path() : fs::absolute(initialPath, ec);
-        if (ec || !fs::exists(rootPath_)) rootPath_ = fs::current_path().root_path();
+        if (ec || !fs::is_directory(rootPath_, ec)) rootPath_ = fs::current_path().root_path();
         RefreshDrives();
         if (initialPath.empty()) StartScanAll(); else StartScan(rootPath_);
     }
@@ -475,7 +608,10 @@ public:
     }
 
     void Run() {
-        while (!WindowShouldClose()) {
+        while (!exitRequested_) {
+            if (WindowShouldClose() && modal_ != ModalType::Unsaved) {
+                if (!GuardUnsaved([this] { exitRequested_ = true; })) break;
+            }
             Update();
             BeginDrawing();
             Draw();
@@ -484,6 +620,40 @@ public:
     }
 
 private:
+    bool GuardUnsaved(std::function<void()> action) {
+        if (!editorDirty_) return false;
+        pendingAction_ = std::move(action);
+        modal_ = ModalType::Unsaved;
+        modalOpenedThisFrame_ = true;
+        editorFocused_ = search_.active = false;
+        gUiEnabled = false;
+        return true;
+    }
+
+    void FinishUnsaved(bool save) {
+        if (save && !SaveEditor()) return;
+        editorDirty_ = false;
+        if (!save) {
+            fs::path path = editorPath_;
+            CloseEditor();
+            if (!path.empty()) LoadEditor(path);
+        }
+        modal_ = ModalType::None;
+        auto action = std::move(pendingAction_);
+        pendingAction_ = {};
+        if (action) action();
+    }
+
+    void CloseEditor() {
+        editorOpen_ = editorDirty_ = editorFocused_ = false;
+        editorText_.clear(); editorPath_.clear();
+        editorScroll_ = {}; editorHorizontal_ = {};
+    }
+
+    void InvalidateTree() {
+        tilesDirty_ = true; cachedCurrent_ = nullptr; tiles_.clear(); lastClickedNode_ = nullptr;
+    }
+
     void LoadFonts() {
         wchar_t windowsDir[MAX_PATH]{};
         GetWindowsDirectoryW(windowsDir, MAX_PATH);
@@ -519,18 +689,23 @@ private:
 
     void StartScan(const fs::path& p) {
         if (deleteInProgress_) return;
+        if (GuardUnsaved([this, path = fs::path(p)] { StartScan(path); })) return;
+        fs::path scanPath = p; // p can refer to a node that is about to be destroyed.
+        CloseEditor(); InvalidateTree(); expanded_.clear(); listScroll_ = {}; sidebarScroll_ = {};
         pendingVolume_.reset();
         allVolumes_ = false;
-        rootPath_ = p;
+        rootPath_ = scanPath;
         current_ = nullptr; selected_ = nullptr; tree_.reset(); tiles_.clear();
-        scanner_.Start(p);
+        scanner_.Start(scanPath);
         scanStart_ = std::chrono::steady_clock::now();
         SetWindowTitle("Win2Stat - Scanning");
-        toast_ = {"Scanning " + PathText(p), theme::cyan, 2.5f};
+        toast_ = {"Scanning " + PathText(scanPath), theme::cyan, 2.5f};
     }
 
     void StartScanAll() {
         if (deleteInProgress_) return;
+        if (GuardUnsaved([this] { StartScanAll(); })) return;
+        CloseEditor(); InvalidateTree(); expanded_.clear(); listScroll_ = {}; sidebarScroll_ = {};
         pendingVolume_.reset();
         std::vector<fs::path> fixed;
         for (const auto& drive : drives_) if (GetDriveTypeW(drive.c_str()) == DRIVE_FIXED) fixed.push_back(drive);
@@ -546,12 +721,14 @@ private:
     void Rescan() { if (allVolumes_) StartScanAll(); else StartScan(rootPath_); }
 
     void Update() {
+        if (IsWindowResized()) tilesDirty_ = true;
         PollDelete();
         if (auto result = scanner_.TakeResult()) {
             lastScanSeconds_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - scanStart_).count();
             tree_ = std::move(result);
             current_ = tree_.get();
             selected_ = current_;
+            expanded_[current_] = true;
             std::ostringstream done;
             done << "Win2Stat - " << tree_->fileCount << " files in " << std::fixed << std::setprecision(1) << lastScanSeconds_ << "s";
             SetWindowTitle(done.str().c_str());
@@ -564,34 +741,39 @@ private:
             }
         }
         if (toast_.life > 0) toast_.life -= GetFrameTime();
-        if (IsKeyDown(KEY_LEFT_CONTROL) && IsKeyPressed(KEY_R)) Rescan();
-        if (IsKeyPressed(KEY_BACKSPACE) && modal_ == ModalType::None && current_ && current_ != tree_.get()) NavigateUp();
-        if (IsKeyDown(KEY_LEFT_CONTROL) && IsKeyPressed(KEY_F)) { search_.active = true; }
-        if (IsKeyDown(KEY_LEFT_CONTROL) && IsKeyPressed(KEY_S) && editorOpen_) SaveEditor();
-        if (IsKeyDown(KEY_LEFT_CONTROL) && IsKeyPressed(KEY_N) && current_ && !current_->path.empty()) OpenModal(ModalType::NewFile);
-        if (IsKeyPressed(KEY_F2) && selected_) OpenModal(ModalType::Rename);
+        if (modal_ != ModalType::None || deleteInProgress_) return;
+        if (ControlDown() && IsKeyPressed(KEY_S) && editorOpen_) SaveEditor();
+        if (ControlDown() && IsKeyPressed(KEY_R)) { Rescan(); return; }
+        if (ControlDown() && IsKeyPressed(KEY_F)) { search_.active = true; editorFocused_ = false; }
+        if (ControlDown() && IsKeyPressed(KEY_N)) { OpenModal(ShiftDown() ? ModalType::NewFolder : ModalType::NewFile); return; }
+        if (search_.active) return;
+        if (editorOpen_ && editorFocused_) { HandleEditorInput(); return; }
+        if (IsKeyPressed(KEY_BACKSPACE)) NavigateUp();
+        if (IsKeyPressed(KEY_F2) && CanDeleteSelected()) OpenModal(ModalType::Rename);
         if (IsKeyPressed(KEY_DELETE) && CanDeleteSelected()) OpenModal(ModalType::DeleteConfirm);
-        if (modal_ == ModalType::None && editorOpen_) HandleEditorInput();
     }
 
     void Navigate(Node* node) {
         if (deleteInProgress_) return;
         if (!node) return;
         if (!node->directory) { Select(node); return; }
-        current_ = node; selected_ = node; search_.value.clear(); tilesDirty_ = true; scroll_ = 0;
+        if (GuardUnsaved([this, node] { Navigate(node); })) return;
+        CloseEditor();
+        current_ = node; selected_ = node; search_.value.clear(); tilesDirty_ = true; listScroll_ = {}; inspectorScroll_ = {};
+        for (Node* ancestor = node; ancestor; ancestor = ancestor->parent) expanded_[ancestor] = true;
     }
 
     void NavigateUp() {
         if (!current_ || current_ == tree_.get()) return;
-        if (allVolumes_ && current_->path == current_->path.root_path()) { Navigate(tree_.get()); return; }
-        auto parent = FindByPath(tree_.get(), current_->path.parent_path());
-        if (parent) Navigate(parent);
+        if (current_->parent) Navigate(current_->parent);
     }
 
     Node* FindByPath(Node* n, const fs::path& p) {
         if (!n) return nullptr;
-        if (n->path == p) return n;
-        for (auto& c : n->children) if (p.native().rfind(c->path.native(), 0) == 0) if (auto found = FindByPath(c.get(), p)) return found;
+        if (NodePath(n) == p) return n;
+        for (auto& c : n->children) if (c->directory || NodePath(c.get()) == p) {
+            if (auto found = FindByPath(c.get(), p)) return found;
+        }
         return nullptr;
     }
 
@@ -604,11 +786,11 @@ private:
     }
 
     void ShowDrive(const fs::path& drive) {
-        bool includedInScan = allVolumes_ || rootPath_.root_path() == drive.root_path();
+        bool includedInScan = allVolumes_ || rootPath_ == drive.root_path();
         if (!includedInScan) { StartScan(drive); return; }
         if (tree_) {
             Node* volume = allVolumes_ ? FindByPath(tree_.get(), drive.root_path()) : tree_.get();
-            if (volume) Navigate(volume);
+            if (volume) Navigate(volume); else StartScan(drive);
             return;
         }
         if (scanner_.Progress().running) {
@@ -623,68 +805,98 @@ private:
 
     void Select(Node* node) {
         if (deleteInProgress_) return;
+        if (node == selected_) return;
+        if (GuardUnsaved([this, node] { Select(node); })) return;
+        CloseEditor(); inspectorScroll_ = {};
         selected_ = node;
-        editorOpen_ = false;
-        editorText_.clear();
         if (node && !node->directory && IsEditable(NodePath(node)) && node->size <= 2 * 1024 * 1024) LoadEditor(NodePath(node));
     }
 
     bool IsEditable(const fs::path& p) {
         static const std::vector<std::string> exts = {".txt", ".md", ".json", ".xml", ".yaml", ".yml", ".ini", ".cfg", ".log", ".csv", ".cpp", ".c", ".h", ".hpp", ".cs", ".js", ".ts", ".py", ".rs", ".html", ".css", ".sql", ".ps1"};
         auto ext = Lower(Narrow(p.extension().wstring()));
-        return std::find(exts.begin(), exts.end(), ext) != exts.end();
+        return ext.empty() || std::find(exts.begin(), exts.end(), ext) != exts.end();
     }
 
     void LoadEditor(const fs::path& p) {
         std::ifstream f(p, std::ios::binary);
-        if (!f) return;
+        if (!f) { toast_ = {"Could not open file for editing", theme::danger, 4}; return; }
         editorText_.assign(std::istreambuf_iterator<char>(f), {});
+        if (editorText_.size() > 2 * 1024 * 1024 || editorText_.find('\0') != std::string::npos) {
+            CloseEditor(); toast_ = {"Use Open for binary files or files over 2 MB", theme::amber, 4}; return;
+        }
+        editorPath_ = p;
+        editorNewline_ = editorText_.find("\r\n") != std::string::npos ? "\r\n" : "\n";
         editorCaret_ = 0;
-        editorOpen_ = true; editorDirty_ = false; editorScroll_ = 0;
+        editorOpen_ = true; editorDirty_ = false; editorScroll_ = {}; editorHorizontal_ = {}; editorFollowCaret_ = true; editorLayoutDirty_ = true;
     }
 
-    void SaveEditor() {
-        if (!selected_ || selected_->directory) return;
-        std::ofstream f(NodePath(selected_), std::ios::binary | std::ios::trunc);
-        if (!f) { toast_ = {"Couldn't save this file", theme::danger, 4}; return; }
-        f.write(editorText_.data(), static_cast<std::streamsize>(editorText_.size()));
+    bool SaveEditor() {
+        if (!editorOpen_ || editorPath_.empty()) return false;
+        std::string error;
+        if (!SaveFile(editorPath_, editorText_, error)) { toast_ = {"Couldn't save: " + error, theme::danger, 5}; return false; }
+        if (auto node = FindByPath(tree_.get(), editorPath_)) {
+            uint64_t previous = node->size, size = editorText_.size();
+            for (Node* n = node; n; n = n->parent) n->size = n->size - previous + size;
+        }
+        InvalidateTree();
         editorDirty_ = false;
-        toast_ = {"Saved " + selected_->name, theme::lime, 3};
+        toast_ = {"Saved " + NameOf(editorPath_), theme::lime, 3};
+        return true;
     }
 
     void HandleEditorInput() {
         if (!editorFocused_) return;
+        size_t previousCaret = editorCaret_;
         int c;
         while ((c = GetCharPressed()) > 0) {
-            if ((c >= 32 || c == '\n') && editorText_.size() < 2 * 1024 * 1024) {
-                editorText_.insert(editorCaret_, 1, static_cast<char>(c)); ++editorCaret_; editorDirty_ = true;
+            if (c >= 32 && !ControlDown()) {
+                int length = 0; const char* utf8 = CodepointToUTF8(c, &length);
+                InsertEditor(std::string(utf8, length));
             }
         }
         if ((IsKeyPressed(KEY_BACKSPACE) || IsKeyPressedRepeat(KEY_BACKSPACE)) && editorCaret_ > 0) {
-            editorText_.erase(--editorCaret_, 1); editorDirty_ = true;
+            size_t start = PreviousCharacter(editorText_, editorCaret_);
+            if (editorText_[start] == '\n' && start > 0 && editorText_[start - 1] == '\r') --start;
+            editorText_.erase(start, editorCaret_ - start); editorCaret_ = start; editorDirty_ = editorLayoutDirty_ = true;
         }
         if ((IsKeyPressed(KEY_DELETE) || IsKeyPressedRepeat(KEY_DELETE)) && editorCaret_ < editorText_.size()) {
-            editorText_.erase(editorCaret_, 1); editorDirty_ = true;
+            size_t end = NextCharacter(editorText_, editorCaret_);
+            if (editorText_[editorCaret_] == '\r' && end < editorText_.size() && editorText_[end] == '\n') ++end;
+            editorText_.erase(editorCaret_, end - editorCaret_); editorDirty_ = editorLayoutDirty_ = true;
         }
-        if ((IsKeyPressed(KEY_LEFT) || IsKeyPressedRepeat(KEY_LEFT)) && editorCaret_ > 0) --editorCaret_;
-        if ((IsKeyPressed(KEY_RIGHT) || IsKeyPressedRepeat(KEY_RIGHT)) && editorCaret_ < editorText_.size()) ++editorCaret_;
+        if ((IsKeyPressed(KEY_LEFT) || IsKeyPressedRepeat(KEY_LEFT)) && editorCaret_ > 0) {
+            editorCaret_ = PreviousCharacter(editorText_, editorCaret_);
+            if (editorText_[editorCaret_] == '\n' && editorCaret_ > 0 && editorText_[editorCaret_ - 1] == '\r') --editorCaret_;
+        }
+        if ((IsKeyPressed(KEY_RIGHT) || IsKeyPressedRepeat(KEY_RIGHT)) && editorCaret_ < editorText_.size()) {
+            editorCaret_ = NextCharacter(editorText_, editorCaret_);
+            if (editorCaret_ < editorText_.size() && editorText_[editorCaret_ - 1] == '\r' && editorText_[editorCaret_] == '\n') ++editorCaret_;
+        }
         if (IsKeyPressed(KEY_HOME)) {
             if (editorCaret_ == 0) editorCaret_ = 0;
             else { auto start = editorText_.rfind('\n', editorCaret_ - 1); editorCaret_ = start == std::string::npos ? 0 : start + 1; }
         }
-        if (IsKeyPressed(KEY_END)) { auto end = editorText_.find('\n', editorCaret_); editorCaret_ = end == std::string::npos ? editorText_.size() : end; }
+        if (IsKeyPressed(KEY_END)) { auto end = editorText_.find('\n', editorCaret_); editorCaret_ = end == std::string::npos ? editorText_.size() : end; if (editorCaret_ > 0 && editorText_[editorCaret_ - 1] == '\r') --editorCaret_; }
         if (IsKeyPressed(KEY_UP)) MoveEditorCaret(-1);
         if (IsKeyPressed(KEY_DOWN)) MoveEditorCaret(1);
-        if (IsKeyPressed(KEY_ENTER)) { editorText_.insert(editorCaret_, 1, '\n'); ++editorCaret_; editorDirty_ = true; }
-        if (IsKeyPressed(KEY_TAB)) { editorText_.insert(editorCaret_, "    "); editorCaret_ += 4; editorDirty_ = true; }
-        if (IsKeyDown(KEY_LEFT_CONTROL) && IsKeyPressed(KEY_V)) {
+        if (IsKeyPressed(KEY_ENTER)) InsertEditor(editorNewline_);
+        if (IsKeyPressed(KEY_TAB)) InsertEditor("    ");
+        if (ControlDown() && IsKeyPressed(KEY_V)) {
             const char* ctext = GetClipboardText();
-            if (ctext) { editorText_.insert(editorCaret_, ctext); editorCaret_ += std::strlen(ctext); editorDirty_ = true; }
+            if (ctext) InsertEditor(ctext);
         }
+        if (IsKeyPressed(KEY_ESCAPE)) editorFocused_ = false;
+        if (editorCaret_ != previousCaret) editorFollowCaret_ = true;
+    }
+
+    void InsertEditor(const std::string& text) {
+        if (editorText_.size() + text.size() > 2 * 1024 * 1024) { toast_ = {"Editor limit: 2 MB", theme::amber, 3}; return; }
+        editorText_.insert(editorCaret_, text); editorCaret_ += text.size(); editorDirty_ = editorLayoutDirty_ = true; editorFollowCaret_ = true;
     }
 
     void MoveEditorCaret(int direction) {
-        size_t lineStart = editorText_.rfind('\n', editorCaret_ ? editorCaret_ - 1 : 0);
+        size_t lineStart = editorCaret_ ? editorText_.rfind('\n', editorCaret_ - 1) : std::string::npos;
         lineStart = lineStart == std::string::npos ? 0 : lineStart + 1;
         size_t column = editorCaret_ - lineStart;
         if (direction < 0) {
@@ -701,6 +913,8 @@ private:
             if (nextEnd == std::string::npos) nextEnd = editorText_.size();
             editorCaret_ = std::min(nextStart + column, nextEnd);
         }
+        while (editorCaret_ > 0 && editorCaret_ < editorText_.size() && (static_cast<unsigned char>(editorText_[editorCaret_]) & 0xc0) == 0x80) --editorCaret_;
+        if (editorCaret_ > 0 && editorText_[editorCaret_ - 1] == '\r') --editorCaret_;
     }
 
     void OpenExternal(const fs::path& p) { ShellExecuteW(nullptr, L"open", p.c_str(), nullptr, nullptr, SW_SHOWNORMAL); }
@@ -710,49 +924,78 @@ private:
         if ((type == ModalType::NewFile || type == ModalType::NewFolder) && (!current_ || current_->path.empty())) {
             toast_ = {"Open a drive first", theme::amber, 3}; return;
         }
-        if (type == ModalType::DeleteConfirm && !CanDeleteSelected()) return;
+        if ((type == ModalType::DeleteConfirm || type == ModalType::Rename) && !CanDeleteSelected()) return;
+        if (GuardUnsaved([this, type] { OpenModal(type); })) return;
         modal_ = type; modalInput_.value.clear(); modalInput_.active = true;
+        search_.active = editorFocused_ = false;
+        modalOpenedThisFrame_ = true; gUiEnabled = false;
         if (type == ModalType::Rename && selected_) modalInput_.value = selected_->name;
     }
 
     void PerformModal() {
-        if (!current_ || current_->path.empty()) return;
-        bool refreshAfter = modal_ != ModalType::DeleteConfirm;
+        if (!current_ || deleteInProgress_) return;
+        if (modal_ == ModalType::DeleteConfirm) { if (CanDeleteSelected()) BeginDelete(); return; }
+        if (!ValidItemName(modalInput_.value)) { toast_ = {"Enter a valid name without a path or reserved characters", theme::danger, 4}; return; }
         std::error_code ec;
         fs::path target;
         switch (modal_) {
             case ModalType::NewFile:
+                if (current_->path.empty()) return;
                 target = current_->path / Widen(modalInput_.value);
-                if (modalInput_.value.empty() || fs::exists(target)) { toast_ = {"Choose a unique file name", theme::danger, 3}; return; }
-                { std::ofstream f(target); if (!f) { toast_ = {"Could not create file", theme::danger, 3}; return; } }
+                { std::string error; if (!CreateEmptyFile(target, error)) { toast_ = {"Could not create: " + error, theme::danger, 4}; return; } }
+                AddCreated(target, false);
                 toast_ = {"File created", theme::lime, 3}; break;
             case ModalType::NewFolder:
+                if (current_->path.empty()) return;
                 target = current_->path / Widen(modalInput_.value);
-                if (modalInput_.value.empty() || !fs::create_directory(target, ec)) { toast_ = {"Could not create folder", theme::danger, 3}; return; }
+                if (!fs::create_directory(target, ec)) { toast_ = {"Could not create folder: " + (ec ? ec.message() : "name already exists"), theme::danger, 4}; return; }
+                AddCreated(target, true);
                 toast_ = {"Folder created", theme::lime, 3}; break;
             case ModalType::Rename:
-                if (!selected_ || modalInput_.value.empty()) return;
+                if (!CanDeleteSelected()) return;
                 target = NodePath(selected_).parent_path() / Widen(modalInput_.value);
                 fs::rename(NodePath(selected_), target, ec);
                 if (ec) { toast_ = {"Couldn't rename: " + ec.message(), theme::danger, 4}; return; }
+                selected_->name = modalInput_.value;
+                RebasePaths(selected_, target);
+                selected_->kind = KindFor(target, selected_->directory);
+                CloseEditor();
+                if (!selected_->directory && IsEditable(target) && selected_->size <= 2 * 1024 * 1024) LoadEditor(target);
+                InvalidateTree();
                 toast_ = {"Renamed", theme::lime, 3}; break;
-            case ModalType::DeleteConfirm:
-                if (!selected_) return;
-                BeginDelete();
-                return;
             default: return;
         }
         modal_ = ModalType::None;
-        if (refreshAfter) StartScan(current_->path.root_path());
+        modalInput_.active = false;
+    }
+
+    static void RebasePaths(Node* node, const fs::path& path) {
+        if (!node->directory) return; // File paths are derived from their parent.
+        node->path = path;
+        for (auto& child : node->children) RebasePaths(child.get(), path / Widen(child->name));
+    }
+
+    void AddCreated(const fs::path& path, bool directory) {
+        auto node = std::make_unique<Node>();
+        node->parent = current_; node->name = NameOf(path); node->directory = directory;
+        node->kind = KindFor(path, directory); node->fileCount = directory ? 0 : 1;
+        if (directory) node->path = path;
+        Node* created = node.get();
+        current_->children.insert(current_->children.begin(), std::move(node));
+        for (Node* n = current_; n; n = n->parent) { if (directory) ++n->folderCount; else ++n->fileCount; }
+        search_.value.clear(); listScroll_ = {}; view_ = ViewMode::List;
+        InvalidateTree(); Select(created);
+        editorFocused_ = editorOpen_;
     }
 
     bool CanDeleteSelected() const {
-        if (!selected_ || selected_ == tree_.get()) return false;
+        if (deleteInProgress_ || !selected_ || selected_ == tree_.get()) return false;
         fs::path path = NodePath(selected_);
         return !path.empty() && path != path.root_path();
     }
 
     void BeginDelete() {
+        if (!CanDeleteSelected()) return;
         deletingNode_ = selected_;
         fs::path path = NodePath(deletingNode_);
         deleteInProgress_ = true;
@@ -781,18 +1024,21 @@ private:
         uint64_t removedSize = victim->size;
         uint64_t removedFiles = victim->fileCount;
         uint64_t removedFolders = victim->folderCount + (victim->directory ? 1 : 0);
-        bool wasCurrent = current_ == victim;
-        if (wasCurrent) current_ = parent;
-        if (selected_ == victim) selected_ = parent;
+        for (Node* n = current_; n; n = n->parent) if (n == victim) { current_ = parent; listScroll_ = {}; break; }
+        for (Node* n = selected_; n; n = n->parent) if (n == victim) { selected_ = parent; CloseEditor(); break; }
         for (Node* n = parent; n; n = n->parent) {
             n->size = n->size > removedSize ? n->size - removedSize : 0;
             n->fileCount = n->fileCount > removedFiles ? n->fileCount - removedFiles : 0;
             n->folderCount = n->folderCount > removedFolders ? n->folderCount - removedFolders : 0;
         }
+        ForgetExpansion(victim);
         std::erase_if(parent->children, [victim](const auto& child) { return child.get() == victim; });
-        cachedCurrent_ = nullptr;
-        tiles_.clear();
-        tilesDirty_ = true;
+        InvalidateTree();
+    }
+
+    void ForgetExpansion(Node* node) {
+        expanded_.erase(node);
+        for (auto& child : node->children) if (child->directory) ForgetExpansion(child.get());
     }
 
     std::vector<Node*> VisibleChildren() {
@@ -818,97 +1064,108 @@ private:
 
     void Draw() {
         int w = GetScreenWidth(), h = GetScreenHeight();
+        bool compact = w < 1180;
+        bool drawer = compact && sidebarOpen_;
+        gUiEnabled = modal_ == ModalType::None && !deleteInProgress_;
         DrawBackdrop(w, h);
         DrawTopbar({0, 0, static_cast<float>(w), 72});
-        float bottom = 34;
-        Rectangle sidebar{0, 72, 244, h - 72 - bottom};
-        Rectangle inspector{static_cast<float>(w - 326), 72, 326, h - 72 - bottom};
-        Rectangle content{244, 72, static_cast<float>(w - 244 - 326), h - 72 - bottom};
-        DrawSidebar(sidebar);
+        float left = compact ? 0.0f : 236.0f;
+        float right = w < 1000 ? 290.0f : 326.0f;
+        Rectangle sidebar{0, 72, 236, static_cast<float>(h - 106)};
+        Rectangle inspector{w - right, 72, right, static_cast<float>(h - 106)};
+        Rectangle content{left, 72, w - left - right, static_cast<float>(h - 106)};
+        if (drawer) gUiEnabled = false;
         DrawContent(content);
         DrawInspector(inspector);
-        DrawStatus({0, static_cast<float>(h) - bottom, static_cast<float>(w), bottom});
-        if (modal_ != ModalType::None) DrawModal(w, h);
+        gUiEnabled = modal_ == ModalType::None && !deleteInProgress_;
+        if (!compact || drawer) DrawSidebar(sidebar);
+        DrawStatus({0, static_cast<float>(h - 34), static_cast<float>(w), 34});
+        if (modal_ != ModalType::None) {
+            gUiEnabled = !modalOpenedThisFrame_;
+            DrawModal(w, h);
+        }
         if (toast_.life > 0) DrawToast(w, h);
+        modalOpenedThisFrame_ = false;
+        gUiEnabled = true;
     }
 
     void DrawTopbar(Rectangle r) {
         DrawRectangleRec(r, Color{7, 10, 20, 252});
-        DrawLine(0, static_cast<int>(r.height - 1), GetScreenWidth(), static_cast<int>(r.height - 1), theme::edge);
-        DrawRectangle(20, 18, 35, 35, WithAlpha(theme::cyan, 28));
-        DrawRectangleLinesEx({20, 18, 35, 35}, 1, theme::cyan);
-        DrawLineEx({25, 43}, {33, 27}, 2, theme::magenta); DrawLineEx({33, 27}, {41, 43}, 2, theme::cyan); DrawLineEx({41, 43}, {50, 25}, 2, theme::magenta);
-        Label("WIN2", 68, 24, 22, theme::text); Label("STAT", 122, 24, 22, theme::cyan);
-        DrawLineEx({68, 51}, {173, 51}, 1, WithAlpha(theme::magenta, 150));
+        DrawLine(0, 71, GetScreenWidth(), 71, theme::edge);
+        Label("WIN2", 18, 24, 22); Label("STAT", 72, 24, 22, theme::cyan);
+        if (GetScreenWidth() < 1180 && Button({138, 17, 92, 39}, sidebarOpen_ ? "HIDE" : "FOLDERS", theme::cyan)) sidebarOpen_ = !sidebarOpen_;
+        float searchX = GetScreenWidth() < 1180 ? 242.0f : 166.0f;
+        Rectangle searchR{searchX, 17, GetScreenWidth() - searchX - 232, 39};
+        auto previous = search_.value;
+        search_.Draw(searchR, "Search files");
+        if (search_.active) editorFocused_ = false;
+        if (previous != search_.value) listScroll_ = {};
+        float x = GetScreenWidth() - 218.0f;
+        if (Button({x, 17, 58, 39}, "MAP", theme::violet, view_ == ViewMode::Map)) view_ = ViewMode::Map;
+        if (Button({x + 64, 17, 58, 39}, "LIST", theme::violet, view_ == ViewMode::List)) view_ = ViewMode::List;
+        if (Button({x + 132, 17, 68, 39}, "SCAN", theme::magenta)) Rescan();
+    }
 
-        Rectangle searchR{GetScreenWidth() / 2.0f - 190, 17, 380, 39};
-        search_.Draw(searchR, "Search", false);
-        Label("/", searchR.x + searchR.width - 23, searchR.y + 11, 15, theme::muted);
-
-        float x = GetScreenWidth() - 292.0f;
-        if (Button({x, 17, 84, 39}, view_ == ViewMode::Map ? "MAP" : "LIST", theme::violet)) view_ = view_ == ViewMode::Map ? ViewMode::List : ViewMode::Map;
-        if (Button({x + 94, 17, 84, 39}, "+ NEW", theme::cyan, true)) OpenModal(ModalType::NewFile);
-        if (Button({x + 188, 17, 84, 39}, "SCAN", theme::magenta)) Rescan();
+    void CollectTreeRows(Node* node, int depth, std::vector<std::pair<Node*, int>>& rows) {
+        if (!node) return;
+        rows.emplace_back(node, depth);
+        if (expanded_[node]) for (auto& child : node->children) if (child->directory) CollectTreeRows(child.get(), depth + 1, rows);
     }
 
     void DrawSidebar(Rectangle r) {
         DrawRectangleRec(r, theme::panel);
-        DrawLine(static_cast<int>(r.x + r.width - 1), static_cast<int>(r.y), static_cast<int>(r.x + r.width - 1), static_cast<int>(r.y + r.height), theme::edge);
-        Label("VOLUMES", 20, r.y + 20, 12, theme::muted);
-        float y = r.y + 46;
-        Rectangle allRow{12, y, 220, 40};
-        bool thisPcActive = allVolumes_ && (!current_ || current_ == tree_.get());
-        if (thisPcActive) { DrawRectangleRec(allRow, WithAlpha(theme::magenta, 18)); DrawRectangle(static_cast<int>(allRow.x), static_cast<int>(allRow.y), 2, static_cast<int>(allRow.height), theme::magenta); }
-        if (Contains(allRow, GetMousePosition())) DrawRectangleRec(allRow, WithAlpha(theme::text, 8));
-        DrawRectangleLinesEx({25, y + 12, 14, 12}, 1, thisPcActive ? theme::magenta : theme::muted);
-        Label("THIS PC", 50, y + 10, 14, thisPcActive ? theme::magenta : theme::muted);
-        if (Contains(allRow, GetMousePosition()) && IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) ShowThisPc();
+        DrawLine(static_cast<int>(r.width - 1), static_cast<int>(r.y), static_cast<int>(r.width - 1), static_cast<int>(r.y + r.height), theme::edge);
+        std::vector<std::pair<Node*, int>> rows;
+        CollectTreeRows(tree_.get(), 0, rows);
+        float contentHeight = 154 + static_cast<float>(drives_.size()) * 58 + static_cast<float>(rows.size()) * 28;
+        ScrollPane(r, contentHeight, sidebarScroll_);
+        BeginClip({r.x, r.y, r.width - 14, r.height});
+        float y = r.y + 20 - sidebarScroll_.offset;
+        Label("VOLUMES", 18, y, 12, theme::muted); y += 26;
+        Rectangle allRow{8, y, r.width - 24, 40};
+        bool active = allVolumes_ && (!current_ || current_ == tree_.get());
+        if (active || UiHit(allRow)) DrawRectangleRec(allRow, WithAlpha(theme::magenta, 20));
+        Label("THIS PC", 24, y + 11, 14, active ? theme::magenta : theme::muted);
+        if (UiHit(allRow) && IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) { ShowThisPc(); sidebarOpen_ = false; EndClip(); return; }
         y += 46;
         for (auto& drive : drives_) {
-            bool active = current_ && !current_->path.empty() && current_->path.root_path() == drive.root_path();
-            if (!current_ && !allVolumes_) active = rootPath_.root_path() == drive.root_path();
-            Rectangle row{12, y, 220, 52};
-            if (active) { DrawRectangleRec(row, WithAlpha(theme::cyan, 18)); DrawRectangle(static_cast<int>(row.x), static_cast<int>(row.y), 2, static_cast<int>(row.height), theme::cyan); }
-            bool hover = Contains(row, GetMousePosition());
-            if (hover) DrawRectangleRec(row, WithAlpha(theme::text, 8));
-            DrawRectangleLinesEx({25, y + 15, 16, 13}, 1, active ? theme::cyan : theme::muted);
-            DrawLine(28, static_cast<int>(y + 31), 38, static_cast<int>(y + 31), active ? theme::cyan : theme::muted);
-            Label(PathText(drive), 55, y + 10, 16, active ? theme::text : theme::muted);
+            active = current_ && NodePath(current_).root_path() == drive.root_path();
+            Rectangle row{8, y, r.width - 24, 52};
+            if (active || UiHit(row)) DrawRectangleRec(row, WithAlpha(theme::cyan, 18));
+            Label(PathText(drive), 24, y + 10, 16, active ? theme::text : theme::muted);
             ULARGE_INTEGER freeBytes{}, totalBytes{};
             if (GetDiskFreeSpaceExW(drive.c_str(), &freeBytes, &totalBytes, nullptr) && totalBytes.QuadPart) {
-                float used = 1.0f - static_cast<float>(static_cast<double>(freeBytes.QuadPart) / static_cast<double>(totalBytes.QuadPart));
-                DrawRectangle(55, static_cast<int>(y + 34), 152, 3, theme::edge);
-                DrawRectangle(55, static_cast<int>(y + 34), static_cast<int>(152 * used), 3, active ? theme::cyan : theme::violet);
+                float used = 1 - static_cast<float>(static_cast<double>(freeBytes.QuadPart) / static_cast<double>(totalBytes.QuadPart));
+                DrawRectangle(24, static_cast<int>(y + 34), 176, 3, theme::edge);
+                DrawRectangle(24, static_cast<int>(y + 34), static_cast<int>(176 * used), 3, theme::cyan);
             }
-            if (hover && IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) ShowDrive(drive);
+            if (UiHit(row) && IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) { ShowDrive(drive); sidebarOpen_ = false; EndClip(); return; }
             y += 58;
         }
-
-        y += 12; Label("FOLDERS", 20, y, 12, theme::muted); y += 30;
-        if (tree_) DrawTreeRow(tree_.get(), y, 0);
-    }
-
-    void DrawTreeRow(Node* n, float& y, int depth) {
-        if (!n || y > GetScreenHeight() - 60 || depth > 5) return;
-        bool ancestor = current_ && current_->path.native().rfind(n->path.native(), 0) == 0;
-        bool current = n == current_;
-        Rectangle row{8.0f + depth * 13, y, 226.0f - depth * 13, 27};
-        bool hover = Contains(row, GetMousePosition());
-        if (current) DrawRectangleRec(row, WithAlpha(theme::cyan, 20)); else if (hover) DrawRectangleRec(row, WithAlpha(theme::text, 8));
-        Label(ancestor && !n->children.empty() ? "v" : ">", row.x + 5, y + 7, 11, current ? theme::cyan : theme::muted);
-        Label(Elide(n->name, row.width - 34, 14), row.x + 21, y + 5, 14, current ? theme::text : theme::muted);
-        if (hover && IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) Navigate(n);
-        y += 28;
-        if (ancestor) {
-            int shown = 0;
-            for (auto& c : n->children) if (c->directory && (++shown <= 8 || c.get() == current_)) DrawTreeRow(c.get(), y, depth + 1);
+        y += 12; Label("FOLDERS", 18, y, 12, theme::muted); y += 30;
+        for (auto [node, depth] : rows) {
+            float indent = std::min(depth * 12.0f, 96.0f);
+            Rectangle row{8 + indent, y, r.width - 24 - indent, 27};
+            if (y + 28 >= r.y && y <= r.y + r.height) {
+                if (node == current_ || UiHit(row)) DrawRectangleRec(row, WithAlpha(theme::cyan, 20));
+                bool hasFolders = std::any_of(node->children.begin(), node->children.end(), [](const auto& c) { return c->directory; });
+                Label(hasFolders ? (expanded_[node] ? "v" : ">") : "-", row.x + 4, y + 6, 12, theme::cyan);
+                Label(Elide(node->name, row.width - 28, 14), row.x + 23, y + 5, 14, node == current_ ? theme::text : theme::muted);
+                if (UiHit(row) && IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) {
+                    if (GetMouseX() < row.x + 22 && hasFolders) expanded_[node] = !expanded_[node];
+                    else { Navigate(node); sidebarOpen_ = false; }
+                    break;
+                }
+            }
+            y += 28;
         }
+        EndClip();
     }
 
     void DrawContent(Rectangle r) {
         DrawRectangleRec(r, Color{7, 10, 19, 242});
-        DrawBreadcrumbs({r.x, r.y, r.width, 60});
-        Rectangle body{r.x + 14, r.y + 72, r.width - 28, r.height - 86};
+        DrawBreadcrumbs({r.x, r.y, r.width, 108});
+        Rectangle body{r.x + 14, r.y + 120, r.width - 28, std::max(1.0f, r.height - 134)};
         if (scanner_.Progress().running) DrawScanning(body);
         else if (!current_) DrawEmpty(body);
         else if (view_ == ViewMode::Map) DrawMap(body);
@@ -917,36 +1174,35 @@ private:
 
     void DrawBreadcrumbs(Rectangle r) {
         DrawLine(static_cast<int>(r.x), static_cast<int>(r.y + r.height), static_cast<int>(r.x + r.width), static_cast<int>(r.y + r.height), theme::edge);
-        if (current_ && current_ != tree_.get() && Button({r.x + 14, r.y + 13, 38, 34}, "<", theme::cyan)) NavigateUp();
-        float x = r.x + (current_ != tree_.get() ? 62 : 18);
-        std::string sector = current_ ? (current_->path.empty() ? current_->name : PathText(current_->path)) : (allVolumes_ ? "THIS PC" : PathText(rootPath_));
-        Label(Elide(sector, r.width - 280, 16), x, r.y + 21, 16, theme::text);
-        if (current_) {
-            auto stat = FormatBytes(current_->size) + "   " + std::to_string(current_->fileCount) + " files";
-            auto sw = MeasureTextEx(UiFont(), stat.c_str(), 13, UiSpacing(13)).x;
-            Label(stat, r.x + r.width - sw - 18, r.y + 22, 13, theme::muted);
-        }
+        bool canGoUp = current_ && current_->parent;
+        if (Button({r.x + 14, r.y + 12, 34, 34}, "<", theme::cyan, false, canGoUp)) NavigateUp();
+        std::string path = current_ ? (current_->path.empty() ? current_->name : PathText(current_->path)) : (allVolumes_ ? "THIS PC" : PathText(rootPath_));
+        Label(Elide(path, r.width - 78, 14), r.x + 60, r.y + 12, 14);
+        if (current_) Label(Elide(FormatBytes(current_->size) + "   " + std::to_string(current_->fileCount) + " files", r.width - 78, 12), r.x + 60, r.y + 33, 12, theme::muted);
+        bool canCreate = current_ && !current_->path.empty() && !scanner_.Progress().running;
+        if (Button({r.x + 14, r.y + 61, 110, 34}, "NEW FILE", theme::cyan, true, canCreate)) OpenModal(ModalType::NewFile);
+        if (Button({r.x + 132, r.y + 61, 132, 34}, "NEW FOLDER", theme::cyan, false, canCreate)) OpenModal(ModalType::NewFolder);
     }
 
     void DrawScanning(Rectangle r) {
         auto& p = scanner_.Progress();
-        float cx = r.x + r.width / 2, cy = r.y + r.height / 2 - 40;
+        float cx = r.x + r.width / 2, cy = r.y + std::max(0.0f, (r.height - 224) / 2) + 50;
         float time = static_cast<float>(GetTime());
-        for (int i = 0; i < 4; ++i) DrawCircleLines(static_cast<int>(cx), static_cast<int>(cy), 33 + i * 12 + std::sin(time * 2 + i) * 3, WithAlpha(i % 2 ? theme::magenta : theme::cyan, static_cast<unsigned char>(100 - i * 18)));
+        for (int i = 0; i < 4; ++i) DrawCircleLines(static_cast<int>(cx), static_cast<int>(cy), 22 + i * 8 + std::sin(time * 2 + i) * 3, WithAlpha(i % 2 ? theme::magenta : theme::cyan, static_cast<unsigned char>(100 - i * 18)));
         DrawCircleSector({cx, cy}, 26, time * 140, time * 140 + 74, 24, WithAlpha(theme::cyan, 100));
-        Label("SCANNING", cx - 51, cy + 70, 18, theme::text);
+        Label("SCANNING", cx - 51, cy + 57, 18, theme::text);
         auto stats = std::to_string(p.files.load()) + " files   " + FormatBytes(p.bytes.load());
         auto sw = MeasureTextEx(UiFont(), stats.c_str(), 14, UiSpacing(14)).x;
-        Label(stats, cx - sw / 2, cy + 99, 14, theme::cyan);
+        Label(stats, cx - sw / 2, cy + 81, 14, theme::cyan);
         std::string path;
         { std::scoped_lock lock(p.pathMutex); path = p.currentPath; }
         path = Elide(path, r.width * .72f, 13);
         auto pw = MeasureTextEx(UiFont(), path.c_str(), 13, UiSpacing(13)).x;
-        Label(path, cx - pw / 2, cy + 128, 13, theme::muted);
+        Label(path, cx - pw / 2, cy + 103, 13, theme::muted);
         float sweep = std::fmod(time * 160, r.width);
         DrawRectangleGradientH(static_cast<int>(r.x), static_cast<int>(r.y + r.height - 6), static_cast<int>(r.width), 2, theme::magenta, theme::cyan);
         DrawRectangle(static_cast<int>(r.x + sweep - 24), static_cast<int>(r.y + r.height - 9), 48, 8, WithAlpha(theme::cyan, 70));
-        if (Button({cx - 48, cy + 158, 96, 35}, "CANCEL", theme::danger)) p.cancel = true;
+        if (Button({cx - 48, std::min(cy + 133, r.y + r.height - 40), 96, 35}, "CANCEL", theme::danger)) p.cancel = true;
     }
 
     void DrawEmpty(Rectangle r) {
@@ -956,15 +1212,17 @@ private:
     void DrawMap(Rectangle r) {
         auto visible = VisibleChildren();
         if (visible.empty()) { Label(search_.value.empty() ? "No files" : "No results", r.x + 24, r.y + 26, 16, theme::muted); return; }
-        if (tilesDirty_ || cachedSearch_ != search_.value || cachedCurrent_ != current_) {
+        if (tilesDirty_ || cachedSearch_ != search_.value || cachedCurrent_ != current_ ||
+            cachedMapRect_.x != r.x || cachedMapRect_.y != r.y || cachedMapRect_.width != r.width || cachedMapRect_.height != r.height) {
             tiles_.clear();
             BuildTiles(visible, r, 0, tiles_);
             tilesDirty_ = false; cachedSearch_ = search_.value; cachedCurrent_ = current_;
+            cachedMapRect_ = r;
         }
         Vector2 mouse = GetMousePosition();
         Node* hovered = nullptr;
         int bestDepth = -1;
-        for (auto& t : tiles_) if (Contains(t.rect, mouse) && t.depth >= bestDepth) { hovered = t.node; bestDepth = t.depth; }
+        for (auto& t : tiles_) if (UiHit(t.rect) && t.depth >= bestDepth) { hovered = t.node; bestDepth = t.depth; }
         for (auto& t : tiles_) {
             Color base = KindColor(t.node->kind);
             bool hot = hovered == t.node;
@@ -978,121 +1236,187 @@ private:
             if (t.rect.width > 70 && t.rect.height > 55 && t.depth == 0)
                 Label(FormatBytes(t.node->size), t.rect.x + 8, t.rect.y + t.rect.height - 20, 12, WithAlpha(base, 210));
         }
-        if (hovered && IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) Select(hovered);
-        if (hovered && IsMouseButtonPressed(MOUSE_LEFT_BUTTON) && GetTime() - lastClick_ < .34) { if (hovered->directory) Navigate(hovered); else OpenExternal(NodePath(hovered)); }
-        if (IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) lastClick_ = GetTime();
+        if (hovered && IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) ClickNode(hovered);
         if (hovered) DrawHoverCard(hovered, mouse);
     }
 
     void DrawHoverCard(Node* n, Vector2 mouse) {
         Rectangle card{mouse.x + 15, mouse.y + 15, 210, 58};
-        if (card.x + card.width > GetScreenWidth() - 330) card.x = mouse.x - card.width - 12;
+        card.x = std::clamp(card.x, 4.0f, GetScreenWidth() - card.width - 4);
+        card.y = std::clamp(card.y, 76.0f, GetScreenHeight() - card.height - 38);
         FillRound(card, .12f, Color{6, 10, 20, 245}); StrokeRound(card, .12f, KindColor(n->kind));
         Label(Elide(n->name, 186, 14), card.x + 12, card.y + 10, 14, theme::text);
         Label(FormatBytes(n->size) + "   " + KindName(n->kind), card.x + 12, card.y + 33, 12, KindColor(n->kind));
     }
 
+    void ClickNode(Node* node) {
+        bool doubleClick = node == lastClickedNode_ && GetTime() - lastClick_ < .34;
+        Select(node);
+        if (doubleClick && modal_ == ModalType::None) {
+            if (node->directory) Navigate(node);
+            else OpenExternal(NodePath(node));
+        }
+        lastClickedNode_ = node; lastClick_ = GetTime();
+    }
+
     void DrawList(Rectangle r) {
         auto items = VisibleChildren();
-        int wheel = static_cast<int>(GetMouseWheelMove());
-        if (Contains(r, GetMousePosition())) scroll_ = std::clamp(scroll_ - wheel * 3, 0, std::max(0, static_cast<int>(items.size()) - 1));
-        Label("NAME", r.x + 14, r.y + 8, 11, theme::muted); Label("TYPE", r.x + r.width - 210, r.y + 8, 11, theme::muted); Label("SIZE", r.x + r.width - 92, r.y + 8, 11, theme::muted);
+        bool showType = r.width >= 490;
+        Label("NAME", r.x + 14, r.y + 8, 12, theme::muted);
+        if (showType) Label("TYPE", r.x + r.width - 210, r.y + 8, 12, theme::muted);
+        Label("SIZE", r.x + r.width - 92, r.y + 8, 12, theme::muted);
         DrawLine(static_cast<int>(r.x), static_cast<int>(r.y + 29), static_cast<int>(r.x + r.width), static_cast<int>(r.y + 29), theme::edge);
-        float y = r.y + 34;
-        for (size_t i = static_cast<size_t>(scroll_); i < items.size() && y + 42 < r.y + r.height; ++i) {
-            auto& n = items[i]; Rectangle row{r.x, y, r.width, 42}; bool hover = Contains(row, GetMousePosition()); bool sel = n == selected_;
-            if (sel) DrawRectangleRec(row, WithAlpha(theme::cyan, 20)); else if (hover) DrawRectangleRec(row, WithAlpha(theme::text, 8));
+        Rectangle body{r.x, r.y + 34, r.width, std::max(1.0f, r.height - 34)};
+        ScrollPane(body, static_cast<float>(items.size()) * 43, listScroll_, 43 * 3);
+        BeginClip({body.x, body.y, body.width - 14, body.height});
+        size_t first = static_cast<size_t>(listScroll_.offset / 43);
+        float y = body.y + static_cast<float>(first) * 43 - listScroll_.offset;
+        for (size_t i = first; i < items.size() && y < body.y + body.height; ++i, y += 43) {
+            Node* n = items[i]; Rectangle row{r.x, y, r.width - 14, 42}; bool hover = UiHit(row); bool sel = n == selected_;
+            if (sel || hover) DrawRectangleRec(row, WithAlpha(theme::cyan, sel ? 20 : 10));
             DrawCircle(static_cast<int>(r.x + 16), static_cast<int>(y + 20), 4, KindColor(n->kind));
-            Label(Elide(n->name, r.width - 310, 15), r.x + 30, y + 11, 15, sel ? theme::text : WithAlpha(theme::text, 220));
-            Label(KindName(n->kind), r.x + r.width - 210, y + 12, 12, KindColor(n->kind));
+            Label(Elide(n->name, r.width - (showType ? 254 : 140), 15), r.x + 30, y + 11, 15);
+            if (showType) Label(KindName(n->kind), r.x + r.width - 210, y + 12, 12, KindColor(n->kind));
             auto sz = FormatBytes(n->size); auto sw = MeasureTextEx(UiFont(), sz.c_str(), 13, UiSpacing(13)).x;
-            Label(sz, r.x + r.width - sw - 12, y + 11, 13, theme::muted);
-            DrawLine(static_cast<int>(r.x), static_cast<int>(y + 41), static_cast<int>(r.x + r.width), static_cast<int>(y + 41), WithAlpha(theme::edge, 120));
-            if (hover && IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) {
-                Select(n); if (GetTime() - lastClick_ < .34) { if (n->directory) Navigate(n); else OpenExternal(NodePath(n)); } lastClick_ = GetTime();
-            }
-            y += 43;
+            Label(sz, r.x + r.width - sw - 22, y + 11, 13, theme::muted);
+            DrawLine(static_cast<int>(r.x), static_cast<int>(y + 41), static_cast<int>(r.x + r.width - 14), static_cast<int>(y + 41), WithAlpha(theme::edge, 120));
+            if (hover && IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) { ClickNode(n); break; }
         }
+        if (items.empty()) Label(search_.value.empty() ? "This folder is empty" : "No results", r.x + 14, body.y + 20, 14, theme::muted);
+        EndClip();
     }
 
     void DrawInspector(Rectangle r) {
         DrawRectangleRec(r, theme::panel);
         DrawLine(static_cast<int>(r.x), static_cast<int>(r.y), static_cast<int>(r.x), static_cast<int>(r.y + r.height), theme::edge);
-        float x = r.x + 20, y = r.y + 20;
-        if (!selected_) { Label("Select a file", x, y, 14, theme::muted); return; }
-        Color accent = KindColor(selected_->kind);
-        FillRound({x, y, 48, 48}, .18f, WithAlpha(accent, 24)); StrokeRound({x, y, 48, 48}, .18f, accent);
-        Label(selected_->directory ? "DIR" : Narrow(NodePath(selected_).extension().wstring()).substr(0, 4), x + 9, y + 17, 12, accent);
-        Label(Elide(selected_->name, r.width - 96, 17), x + 62, y + 4, 17, theme::text);
-        Label(KindName(selected_->kind), x + 62, y + 29, 11, accent); y += 68;
-        Label("SIZE", x, y, 10, theme::muted); Label(FormatBytes(selected_->size), x, y + 17, 20, theme::text);
-        if (selected_->directory) { Label("CONTENTS", x + 156, y, 10, theme::muted); Label(std::to_string(selected_->fileCount) + " files", x + 156, y + 19, 15, theme::text); }
-        y += 58; Label("PATH", x, y, 10, theme::muted); y += 17;
-        Label(Elide(PathText(NodePath(selected_)), r.width - 40, 12), x, y, 12, theme::muted); y += 36;
-        float bw = (r.width - 52) / 3;
-        if (Button({x, y, bw, 34}, "OPEN", accent)) selected_->directory ? Navigate(selected_) : OpenExternal(NodePath(selected_));
-        if (Button({x + bw + 6, y, bw, 34}, "RENAME", theme::violet)) OpenModal(ModalType::Rename);
-        if (CanDeleteSelected() && Button({x + (bw + 6) * 2, y, bw, 34}, "DELETE", theme::danger)) OpenModal(ModalType::DeleteConfirm);
-        y += 51;
+        float x = r.x + 16, y = r.y + 16, width = r.width - 32;
+        if (!selected_) { Label("Select a file or folder", x, y, 14, theme::muted); return; }
+        Label(Elide(selected_->name, width, 17), x, y, 17); y += 26;
+        Label(std::string(KindName(selected_->kind)) + "   " + FormatBytes(selected_->size), x, y, 13, KindColor(selected_->kind)); y += 25;
+        Label("PATH", x, y, 12, theme::muted); y += 18;
+        Label(Elide(PathText(NodePath(selected_)), width, 12), x, y, 12, theme::muted); y += 28;
+        float bw = (width - 8) / 2;
+        if (Button({x, y, bw, 34}, "OPEN", theme::cyan)) { selected_->directory ? Navigate(selected_) : OpenExternal(NodePath(selected_)); return; }
+        bool canEdit = !selected_->directory && IsEditable(NodePath(selected_)) && selected_->size <= 2 * 1024 * 1024;
+        if (Button({x + bw + 8, y, bw, 34}, "EDIT", theme::lime, editorFocused_, canEdit)) {
+            if (!editorOpen_) LoadEditor(NodePath(selected_));
+            editorFocused_ = editorOpen_; search_.active = false;
+            editorFocusRequested_ = true;
+        }
+        y += 42;
+        if (Button({x, y, bw, 34}, "RENAME", theme::violet, false, CanDeleteSelected())) OpenModal(ModalType::Rename);
+        if (Button({x + bw + 8, y, bw, 34}, "DELETE", theme::danger, false, CanDeleteSelected())) OpenModal(ModalType::DeleteConfirm);
+        y += 48;
         if (selected_->directory) {
-            Label("BY TYPE", x, y, 10, theme::muted); y += 24;
+            Rectangle body{x, y, width, std::max(1.0f, r.y + r.height - y - 12)};
             std::unordered_map<Kind, uint64_t> sums;
             for (auto& c : selected_->children) sums[c->kind] += c->size;
-            for (auto kind : {Kind::Folder, Kind::Video, Kind::Image, Kind::Code, Kind::Archive, Kind::Document, Kind::Other}) {
-                auto amount = sums[kind]; if (!amount || selected_->size == 0) continue;
-                float ratio = static_cast<float>(static_cast<double>(amount) / static_cast<double>(selected_->size));
-                Label(KindName(kind), x, y, 11, KindColor(kind)); Label(FormatBytes(amount), x + 185, y, 11, theme::muted);
-                DrawRectangle(static_cast<int>(x), static_cast<int>(y + 17), static_cast<int>(r.width - 40), 4, theme::edge);
-                DrawRectangle(static_cast<int>(x), static_cast<int>(y + 17), static_cast<int>((r.width - 40) * ratio), 4, KindColor(kind)); y += 36;
+            ScrollPane(body, 62 + static_cast<float>(sums.size()) * 38, inspectorScroll_);
+            BeginClip({body.x, body.y, body.width - 14, body.height});
+            y -= inspectorScroll_.offset;
+            Label(std::to_string(selected_->fileCount) + " files / " + std::to_string(selected_->folderCount) + " folders", x, y, 13, theme::muted); y += 30;
+            Label("BY TYPE", x, y, 12, theme::muted); y += 26;
+            for (auto kind : {Kind::Folder, Kind::Video, Kind::Image, Kind::Audio, Kind::Code, Kind::Archive, Kind::Document, Kind::Executable, Kind::Other}) {
+                auto found = sums.find(kind); if (found == sums.end()) continue;
+                uint64_t amount = found->second;
+                float ratio = selected_->size ? static_cast<float>(static_cast<double>(amount) / selected_->size) : 0;
+                Label(KindName(kind), x, y, 12, KindColor(kind));
+                auto size = FormatBytes(amount); float sw = MeasureTextEx(UiFont(), size.c_str(), 12, UiSpacing(12)).x;
+                Label(size, x + width - sw - 18, y, 12, theme::muted);
+                DrawRectangle(static_cast<int>(x), static_cast<int>(y + 19), static_cast<int>(width - 18), 4, theme::edge);
+                DrawRectangle(static_cast<int>(x), static_cast<int>(y + 19), static_cast<int>((width - 18) * ratio), 4, KindColor(kind)); y += 38;
             }
+            EndClip();
         } else if (editorOpen_) {
-            Label(editorDirty_ ? "EDITING   UNSAVED" : "EDITING", x, y, 10, editorDirty_ ? theme::amber : theme::muted); y += 20;
-            Rectangle edit{x, y, r.width - 40, r.y + r.height - y - 58};
+            Label(editorDirty_ ? "TEXT EDITOR / UNSAVED" : "TEXT EDITOR", x, y, 12, editorDirty_ ? theme::amber : theme::muted); y += 22;
+            Rectangle edit{x, y, width, std::max(32.0f, r.y + r.height - y - 52)};
             DrawEditor(edit);
-            if (Button({x, r.y + r.height - 47, r.width - 40, 34}, editorDirty_ ? "SAVE" : "SAVED", theme::lime, editorDirty_)) SaveEditor();
+            if (Button({x, r.y + r.height - 42, width, 32}, editorDirty_ ? "SAVE CHANGES  (Ctrl+S)" : "SAVED", theme::lime, editorDirty_, editorDirty_)) SaveEditor();
         } else {
-            Rectangle note{x, y, r.width - 40, 72}; FillRound(note, .08f, theme::panel2); StrokeRound(note, .08f, theme::edge);
-            Label("No preview", x + 12, y + 14, 13, theme::muted);
-            Label("Open to view", x + 12, y + 39, 12, theme::muted);
+            Label("Open in its default application", x, y, 13, theme::muted);
+            Label("Text editor supports files up to 2 MB", x, y + 24, 12, theme::muted);
         }
     }
 
     void DrawEditor(Rectangle r) {
         FillRound(r, .04f, Color{5, 8, 16, 255}); StrokeRound(r, .04f, editorFocused_ ? theme::cyan : theme::edge);
-        if (IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) {
-            editorFocused_ = Contains(r, GetMousePosition());
-            if (editorFocused_) {
-                Vector2 m = GetMousePosition();
-                int clickedLine = editorScroll_ + std::max(0, static_cast<int>((m.y - r.y - 7) / 17.0f));
-                size_t start = 0;
-                for (int i = 0; i < clickedLine && start < editorText_.size(); ++i) { auto nl = editorText_.find('\n', start); start = nl == std::string::npos ? editorText_.size() : nl + 1; }
-                size_t end = editorText_.find('\n', start); if (end == std::string::npos) end = editorText_.size();
-                size_t col = static_cast<size_t>(std::max(0.0f, (m.x - r.x - 39) / 7.8f));
-                editorCaret_ = std::min(start + col, end);
-            }
+        constexpr float lineH = 18, fontSize = 13;
+        if (editorLayoutDirty_) {
+          editorLines_ = {0}; editorLongest_ = 0;
+          for (size_t start = 0; start <= editorText_.size();) {
+            size_t end = editorText_.find('\n', start);
+            if (end == std::string::npos) end = editorText_.size();
+            std::string line = editorText_.substr(start, end - start);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            editorLongest_ = std::max(editorLongest_, MeasureTextEx(MonoFont(), line.c_str(), fontSize, 0).x);
+            if (end == editorText_.size()) break;
+            start = end + 1; editorLines_.push_back(start);
+          }
+          editorLayoutDirty_ = false;
         }
-        BeginScissorMode(static_cast<int>(r.x + 1), static_cast<int>(r.y + 1), static_cast<int>(r.width - 2), static_cast<int>(r.height - 2));
-        const float lineH = 17, fontSize = 13;
-        int totalLines = 1 + static_cast<int>(std::count(editorText_.begin(), editorText_.end(), '\n'));
-        if (Contains(r, GetMousePosition())) editorScroll_ = std::clamp(editorScroll_ - static_cast<int>(GetMouseWheelMove() * 3), 0, std::max(0, totalLines - static_cast<int>(r.height / lineH) + 2));
-        size_t caretLine = static_cast<size_t>(std::count(editorText_.begin(), editorText_.begin() + static_cast<std::ptrdiff_t>(std::min(editorCaret_, editorText_.size())), '\n'));
-        size_t caretStart = editorText_.rfind('\n', editorCaret_ ? editorCaret_ - 1 : 0);
-        caretStart = caretStart == std::string::npos ? 0 : caretStart + 1;
-        std::string caretPrefix = editorText_.substr(caretStart, editorCaret_ - caretStart);
-        std::istringstream ss(editorText_); std::string line; int lineNo = 0; float y = r.y + 7;
-        while (std::getline(ss, line)) {
-            if (lineNo++ < editorScroll_) continue;
-            MonoLabel(std::to_string(lineNo), r.x + 8, y, fontSize, WithAlpha(theme::muted, 120));
-            MonoLabel(line, r.x + 39, y, fontSize, WithAlpha(theme::text, 220)); y += lineH;
-            if (y > r.y + r.height - lineH) break;
+        const auto& starts = editorLines_;
+        float gutter = std::max(34.0f, MeasureTextEx(MonoFont(), std::to_string(starts.size()).c_str(), fontSize, 0).x + 12);
+        Rectangle viewport{r.x + gutter, r.y + 5, std::max(1.0f, r.width - gutter - 14), std::max(1.0f, r.height - 20)};
+        size_t caretLine = static_cast<size_t>(std::upper_bound(starts.begin(), starts.end(), editorCaret_) - starts.begin() - 1);
+        float caretWidth = MeasureTextEx(MonoFont(), editorText_.substr(starts[caretLine], editorCaret_ - starts[caretLine]).c_str(), fontSize, 0).x;
+        if (editorFollowCaret_) {
+            float caretY = static_cast<float>(caretLine) * lineH;
+            if (caretY < editorScroll_.offset) editorScroll_.offset = caretY;
+            if (caretY + lineH > editorScroll_.offset + viewport.height) editorScroll_.offset = caretY + lineH - viewport.height;
+            if (caretWidth < editorHorizontal_.offset) editorHorizontal_.offset = caretWidth;
+            if (caretWidth + 8 > editorHorizontal_.offset + viewport.width) editorHorizontal_.offset = caretWidth + 8 - viewport.width;
+            editorFollowCaret_ = false;
         }
-        if (editorText_.empty()) Label("Start typing...", r.x + 39, r.y + 8, 13, theme::muted);
+        if (UiHit(r)) {
+            Vector2 wheel = GetMouseWheelMoveV();
+            if (ShiftDown()) editorHorizontal_.offset -= wheel.y * 48;
+            editorHorizontal_.offset -= wheel.x * 48;
+        }
+        ScrollPane({r.x, viewport.y, r.width, viewport.height}, static_cast<float>(starts.size()) * lineH, editorScroll_, lineH * 3);
+        ScrollPane({viewport.x, r.y, viewport.width, r.height}, editorLongest_ + 10, editorHorizontal_, 0, true);
+        if (gUiEnabled && IsMouseButtonPressed(MOUSE_LEFT_BUTTON) && !editorFocusRequested_) {
+            if (UiHit(viewport)) {
+                editorFocused_ = true; search_.active = false;
+                size_t line = std::min(starts.size() - 1, static_cast<size_t>(std::max(0.0f, (GetMouseY() - viewport.y + editorScroll_.offset) / lineH)));
+                size_t start = starts[line], end = editorText_.find('\n', start);
+                if (end == std::string::npos) end = editorText_.size();
+                if (end > start && editorText_[end - 1] == '\r') --end;
+                float clickedX = GetMouseX() - viewport.x + editorHorizontal_.offset;
+                editorCaret_ = start;
+                for (size_t at = start; at < end; at = NextCharacter(editorText_, at)) {
+                    size_t next = NextCharacter(editorText_, at);
+                    float before = MeasureTextEx(MonoFont(), editorText_.substr(start, at - start).c_str(), fontSize, 0).x;
+                    float after = MeasureTextEx(MonoFont(), editorText_.substr(start, next - start).c_str(), fontSize, 0).x;
+                    if (clickedX < (before + after) / 2) break;
+                    editorCaret_ = next;
+                }
+            } else if (!UiHit(r)) editorFocused_ = false;
+        }
+        editorFocusRequested_ = false;
+        size_t first = static_cast<size_t>(editorScroll_.offset / lineH);
+        BeginClip({r.x + 2, viewport.y, gutter - 4, viewport.height});
+        for (size_t i = first; i < starts.size(); ++i) {
+            float y = viewport.y + static_cast<float>(i) * lineH - editorScroll_.offset;
+            if (y >= viewport.y + viewport.height) break;
+            MonoLabel(std::to_string(i + 1), r.x + 5, y, fontSize, theme::muted);
+        }
+        EndClip();
+        BeginClip(viewport);
+        for (size_t i = first; i < starts.size(); ++i) {
+            float y = viewport.y + static_cast<float>(i) * lineH - editorScroll_.offset;
+            if (y >= viewport.y + viewport.height) break;
+            size_t end = editorText_.find('\n', starts[i]); if (end == std::string::npos) end = editorText_.size();
+            std::string line = editorText_.substr(starts[i], end - starts[i]);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            MonoLabel(line, viewport.x - editorHorizontal_.offset, y, fontSize);
+        }
+        if (editorText_.empty()) Label("Click here to type...", viewport.x, viewport.y, 13, theme::muted);
         if (editorFocused_ && std::fmod(GetTime(), 1.0) < .55) {
-            float caretY = r.y + 7 + (static_cast<float>(caretLine) - editorScroll_) * lineH;
-            float caretX = r.x + 39 + MeasureTextEx(MonoFont(), caretPrefix.c_str(), fontSize, 0).x;
-            if (caretY >= r.y + 4 && caretY < r.y + r.height - lineH) DrawLineEx({caretX, caretY}, {caretX, caretY + lineH - 2}, 1.4f, theme::cyan);
+            float caretY = viewport.y + static_cast<float>(caretLine) * lineH - editorScroll_.offset;
+            float caretX = viewport.x + caretWidth - editorHorizontal_.offset;
+            DrawLineEx({caretX, caretY}, {caretX, caretY + lineH - 2}, 1.4f, theme::cyan);
         }
-        EndScissorMode();
+        EndClip();
     }
 
     void DrawStatus(Rectangle r) {
@@ -1110,37 +1434,47 @@ private:
 
     void DrawModal(int w, int h) {
         DrawRectangle(0, 0, w, h, Color{1, 2, 7, 238});
-        Rectangle box{w / 2.0f - 220, h / 2.0f - 115, 440, 230};
-        FillRound({box.x + 8, box.y + 9, box.width, box.height}, .08f, Color{0, 0, 0, 190});
+        Rectangle box{w / 2.0f - 240, h / 2.0f - 128, 480, 256};
         FillRound(box, .08f, Color{7, 11, 22, 255});
         StrokeRound(box, .08f, modal_ == ModalType::DeleteConfirm ? theme::danger : theme::cyan, 1.5f);
-        std::string title, desc;
+        std::string title, desc, action = "CREATE";
         switch (modal_) {
-            case ModalType::NewFile: title = "NEW FILE"; desc = "Include the file extension."; break;
+            case ModalType::NewFile: title = "NEW FILE"; desc = "Include the file extension, for example notes.txt."; break;
             case ModalType::NewFolder: title = "NEW FOLDER"; desc = "Choose a folder name."; break;
-            case ModalType::Rename: title = "RENAME"; desc = selected_ ? selected_->name : ""; break;
-            case ModalType::DeleteConfirm: title = "DELETE PERMANENTLY?"; desc = selected_ ? selected_->name : ""; break;
-            default: break;
+            case ModalType::Rename: title = "RENAME"; desc = selected_ ? selected_->name : ""; action = "RENAME"; break;
+            case ModalType::DeleteConfirm: title = "DELETE PERMANENTLY?"; desc = selected_ ? PathText(NodePath(selected_)) : ""; action = "DELETE"; break;
+            case ModalType::Unsaved: title = "SAVE YOUR CHANGES?"; desc = NameOf(editorPath_); break;
+            default: return;
         }
         Label(title, box.x + 24, box.y + 23, 18, modal_ == ModalType::DeleteConfirm ? theme::danger : theme::text);
         Label(Elide(desc, box.width - 48, 13), box.x + 24, box.y + 55, 13, theme::muted);
-        bool submit = false;
-        if (modal_ != ModalType::DeleteConfirm) submit = modalInput_.Draw({box.x + 24, box.y + 88, box.width - 48, 42}, "Name", true);
-        else Label("This cannot be undone.", box.x + 24, box.y + 94, 12, theme::danger);
-        if (Button({box.x + 24, box.y + 166, 118, 38}, modal_ == ModalType::DeleteConfirm ? "DELETE" : "CREATE", modal_ == ModalType::DeleteConfirm ? theme::danger : theme::cyan, true) || submit) PerformModal();
-        if (modal_ != ModalType::DeleteConfirm && Button({box.x + 151, box.y + 166, 118, 38}, modal_ == ModalType::NewFile ? "FOLDER" : "CANCEL", theme::violet)) {
-            if (modal_ == ModalType::NewFile) modal_ = ModalType::NewFolder; else modal_ = ModalType::None;
+        if (modal_ == ModalType::Unsaved) {
+            Label("Save before continuing, or discard your edits.", box.x + 24, box.y + 97, 14, theme::amber);
+            if (Button({box.x + 24, box.y + 192, 132, 38}, "SAVE", theme::lime, true)) { FinishUnsaved(true); return; }
+            if (Button({box.x + 170, box.y + 192, 132, 38}, "DISCARD", theme::danger)) { FinishUnsaved(false); return; }
+        } else {
+            bool submit = false;
+            if (modal_ != ModalType::DeleteConfirm) {
+                submit = modalInput_.Draw({box.x + 24, box.y + 88, box.width - 48, 42}, "Name", true);
+                if (current_) Label(Elide("In: " + PathText(current_->path), box.width - 48, 12), box.x + 24, box.y + 147, 12, theme::muted);
+            } else {
+                Label("This cannot be undone.", box.x + 24, box.y + 96, 14, theme::danger);
+                if (selected_ && selected_->directory) Label("The folder and all of its contents will be removed.", box.x + 24, box.y + 126, 13, theme::muted);
+            }
+            if (Button({box.x + 24, box.y + 192, 132, 38}, action, modal_ == ModalType::DeleteConfirm ? theme::danger : theme::cyan, true) || submit) { PerformModal(); return; }
         }
-        if (Button({box.x + box.width - 142, box.y + 166, 118, 38}, "CANCEL", theme::muted)) modal_ = ModalType::None;
-        if (IsKeyPressed(KEY_ESCAPE)) modal_ = ModalType::None;
+        if (Button({box.x + box.width - 156, box.y + 192, 132, 38}, "CANCEL", theme::muted) || (gUiEnabled && IsKeyPressed(KEY_ESCAPE))) {
+            modal_ = ModalType::None; pendingAction_ = {}; modalInput_.active = false;
+        }
     }
 
     void DrawToast(int w, int h) {
-        auto tw = MeasureTextEx(UiFont(), toast_.text.c_str(), 14, UiSpacing(14)).x;
+        auto shown = Elide(toast_.text, w - 88.0f, 14);
+        auto tw = MeasureTextEx(UiFont(), shown.c_str(), 14, UiSpacing(14)).x;
         Rectangle r{w / 2.0f - tw / 2 - 20, h - 82.0f, tw + 40, 36};
         FillRound(r, .25f, Color{8, 14, 26, 245}); StrokeRound(r, .25f, toast_.color);
         DrawCircle(static_cast<int>(r.x + 14), static_cast<int>(r.y + 18), 3, toast_.color);
-        Label(toast_.text, r.x + 24, r.y + 10, 14, theme::text);
+        Label(shown, r.x + 24, r.y + 10, 14, theme::text);
     }
 
     Scanner scanner_;
@@ -1152,26 +1486,38 @@ private:
     Node* selected_ = nullptr;
     Node* cachedCurrent_ = nullptr;
     std::vector<Tile> tiles_;
+    Rectangle cachedMapRect_{};
     bool tilesDirty_ = true;
     std::string cachedSearch_;
     TextField search_, modalInput_;
     ViewMode view_ = ViewMode::Map;
     ModalType modal_ = ModalType::None;
     Toast toast_;
-    int scroll_ = 0;
+    ScrollState listScroll_, sidebarScroll_, inspectorScroll_;
+    std::unordered_map<Node*, bool> expanded_;
+    bool sidebarOpen_ = false;
     double lastClick_ = -1;
+    Node* lastClickedNode_ = nullptr;
     bool editorOpen_ = false, editorDirty_ = false, editorFocused_ = false;
     bool allVolumes_ = false;
     bool deleteInProgress_ = false;
+    bool modalOpenedThisFrame_ = false, exitRequested_ = false;
+    std::function<void()> pendingAction_;
     Node* deletingNode_ = nullptr;
     std::future<DeleteResult> deleteFuture_;
     std::chrono::steady_clock::time_point scanStart_{};
     double lastScanSeconds_ = 0;
     std::string editorText_;
+    fs::path editorPath_;
+    std::string editorNewline_ = "\n";
     size_t editorCaret_ = 0;
-    int editorScroll_ = 0;
+    ScrollState editorScroll_, editorHorizontal_;
+    bool editorFollowCaret_ = false, editorFocusRequested_ = false, editorLayoutDirty_ = true;
+    std::vector<size_t> editorLines_{0};
+    float editorLongest_ = 0;
 };
 
+#ifndef WIN2STAT_TEST
 int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
     fs::path initial;
     int argc = 0;
@@ -1182,3 +1528,4 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
     app.Run();
     return 0;
 }
+#endif
