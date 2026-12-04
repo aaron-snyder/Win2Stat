@@ -1,4 +1,5 @@
 /build/
+/build-dist/
 /dist/
 /.deps/
 *.user
@@ -9,3 +10,4 @@
 *.dll
 *.a
 *.lib
+*.lnk

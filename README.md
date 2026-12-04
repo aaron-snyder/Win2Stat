@@ -70,3 +70,15 @@ cmake -S . -B build -DWIN2STAT_BUILD_TESTS=ON
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
+
+## Installer
+
+`installer/Win2Stat.iss` packages the Release build into `dist/Win2Stat-Setup.exe`
+with [Inno Setup 6](https://jrsoftware.org/isinfo.php). It installs per-user (no admin),
+adds Start menu and desktop shortcuts, and registers an uninstaller.
+
+```powershell
+cmake -S . -B build-dist
+cmake --build build-dist --config Release
+& "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" installer\Win2Stat.iss
+```
